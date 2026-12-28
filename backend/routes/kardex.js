@@ -4,6 +4,7 @@ const { authMiddleware, requireRole } = require('../middleware/auth');
 const { recalcularCostosKardex } = require('../services/recalculoCostos');
 const { propagarPreciosARecepciones } = require('../services/syncOrdenesCompraLegacy');
 const { assertPeriodoAbierto } = require('../services/cierrePeriodo');
+const { registrarAuditoria, getClientIP } = require('../middleware/audit');
 
 router.use(authMiddleware);
 
@@ -732,6 +733,158 @@ router.delete('/:id', async (req, res) => {
     res.status(500).json({ error: 'Error al eliminar' });
   } finally {
     conn.release();
+  }
+});
+
+// ── Edición manual de una línea del Kardex (solo admin) ─────────────────────
+const PASSWORD_CONFIRMACION_EDICION = '@ayala.com';
+const TIPOS_KARDEX = ['SALDO_INICIAL', 'RECEPCION', 'COMPRA', 'TRANSFERENCIA_IN', 'TRANSFERENCIA_OUT',
+  'AJUSTE_POS', 'AJUSTE_NEG', 'CONSUMO', 'DEVOLUCION', 'SALIDA_CONSUMO', 'SALIDA_RESERVA'];
+
+const falla = (mensaje, status = 400) => Object.assign(new Error(mensaje), { status });
+const conSigno = k => (k.movimiento === 'entrada' ? 1 : -1) * parseFloat(k.cantidad);
+
+async function moverStock(conn, productoId, almacenId, delta) {
+  if (Math.abs(delta) < 0.00005) return;
+  const [[inv]] = await conn.query(
+    'SELECT stock_fisico FROM maquicombus_inventario WHERE producto_id = ? AND almacen_id = ? FOR UPDATE', [productoId, almacenId]);
+  const nuevo = (inv ? parseFloat(inv.stock_fisico) : 0) + delta;
+  if (nuevo < -0.00005) throw falla(`El cambio dejaría el stock del almacén en ${nuevo.toFixed(2)}`);
+  if (inv) await conn.query('UPDATE maquicombus_inventario SET stock_fisico = ? WHERE producto_id = ? AND almacen_id = ?', [nuevo, productoId, almacenId]);
+  else await conn.query('INSERT INTO maquicombus_inventario (producto_id, almacen_id, stock_fisico, costo_promedio) VALUES (?, ?, ?, 0)', [productoId, almacenId, nuevo]);
+}
+
+// Rehace los saldos corridos con los costos ya guardados (no revaloriza ningún movimiento).
+async function rehacerSaldos(conn, productoId, almacenId) {
+  const [rows] = await conn.query(
+    `SELECT id, movimiento, cantidad, valor_total FROM maquicombus_kardex
+     WHERE producto_id = ? AND almacen_id = ? AND cierre_periodo_id IS NULL ORDER BY ${ORDEN_KARDEX}`, [productoId, almacenId]);
+  let cant = 0, valor = 0;
+  for (const r of rows) {
+    const signo = r.movimiento === 'entrada' ? 1 : -1;
+    cant += signo * parseFloat(r.cantidad);
+    valor += signo * parseFloat(r.valor_total);
+    await conn.query('UPDATE maquicombus_kardex SET saldo_cantidad = ?, saldo_valor = ?, saldo_costo_unitario = ? WHERE id = ?',
+      [cant, valor, cant > 0.00005 ? valor / cant : 0, r.id]);
+  }
+  // Costo promedio del inventario: solo si el Kardex cuadra con el stock físico.
+  await conn.query(
+    'UPDATE maquicombus_inventario SET costo_promedio = ? WHERE producto_id = ? AND almacen_id = ? AND ABS(stock_fisico - ?) < 0.01',
+    [cant > 0.00005 ? valor / cant : 0, productoId, almacenId, cant]);
+}
+
+// GET /api/kardex/:id - valores guardados de la línea (el listado completa factura y otros datos)
+router.get('/:id', requireRole('admin'), async (req, res) => {
+  try {
+    const [[k]] = await pool.query('SELECT * FROM maquicombus_kardex WHERE id = ?', [req.params.id]);
+    if (!k) return res.status(404).json({ error: 'Registro no encontrado' });
+    res.json(k);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Error al obtener el registro' });
+  }
+});
+
+// PUT /api/kardex/:id - edita la línea, ajusta stock y saldos, y refleja cantidad/costo en la
+// salida o transferencia de origen. Recepciones y órdenes de compra no se modifican.
+router.put('/:id', requireRole('admin'), async (req, res) => {
+  const b = req.body || {};
+  if (b.password !== PASSWORD_CONFIRMACION_EDICION) return res.status(403).json({ error: 'Contraseña de confirmación incorrecta' });
+
+  const nuevo = {
+    producto_id: Number(b.producto_id), almacen_id: Number(b.almacen_id),
+    centro_costo_id: b.centro_costo_id ? Number(b.centro_costo_id) : null,
+    fecha: String(b.fecha || ''), tipo_documento: b.tipo_documento,
+    numero_documento: String(b.numero_documento || '').trim(),
+    movimiento: b.movimiento, cantidad: Number(b.cantidad), costo_unitario: Number(b.costo_unitario),
+    nro_factura: String(b.nro_factura || '').trim() || null, tipo_stock: b.tipo_stock,
+  };
+  if (!nuevo.producto_id || !nuevo.almacen_id || !/^\d{4}-\d{2}-\d{2}$/.test(nuevo.fecha) || !nuevo.numero_documento
+      || !TIPOS_KARDEX.includes(nuevo.tipo_documento) || !['entrada', 'salida'].includes(nuevo.movimiento)
+      || !['consumo', 'reserva'].includes(nuevo.tipo_stock) || !(nuevo.cantidad > 0) || !(nuevo.costo_unitario >= 0)) {
+    return res.status(400).json({ error: 'Revise los datos: cantidad mayor a 0, costo no negativo y campos obligatorios completos' });
+  }
+  nuevo.valor_total = nuevo.cantidad * nuevo.costo_unitario;
+
+  let conn;
+  try {
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+    const [[k]] = await conn.query('SELECT * FROM maquicombus_kardex WHERE id = ? FOR UPDATE', [req.params.id]);
+    if (!k) throw falla('Registro no encontrado', 404);
+    if (k.cierre_periodo_id) throw falla('Esta línea la generó un cierre de período: reabra el período para cambiarla', 409);
+    await assertPeriodoAbierto(conn, k.fecha);
+    await assertPeriodoAbierto(conn, nuevo.fecha);
+
+    const columnas = Object.keys(nuevo);
+    await conn.query(`UPDATE maquicombus_kardex SET ${columnas.map(c => `${c} = ?`).join(', ')} WHERE id = ?`,
+      [...columnas.map(c => nuevo[c]), k.id]);
+
+    const pares = new Map();
+    const marcar = (p, a) => pares.set(`${p}|${a}`, [p, a]);
+    marcar(k.producto_id, k.almacen_id);
+    marcar(nuevo.producto_id, nuevo.almacen_id);
+    if (k.producto_id === nuevo.producto_id && k.almacen_id === nuevo.almacen_id) {
+      await moverStock(conn, k.producto_id, k.almacen_id, conSigno(nuevo) - conSigno(k));
+    } else {
+      await moverStock(conn, k.producto_id, k.almacen_id, -conSigno(k));
+      await moverStock(conn, nuevo.producto_id, nuevo.almacen_id, conSigno(nuevo));
+    }
+
+    const cambioCant = Math.abs(nuevo.cantidad - parseFloat(k.cantidad)) > 0.00005;
+    const cambioCosto = Math.abs(nuevo.costo_unitario - parseFloat(k.costo_unitario)) > 0.00005;
+
+    if (['SALIDA_CONSUMO', 'SALIDA_RESERVA'].includes(k.tipo_documento) && k.referencia_id) {
+      const [[d]] = await conn.query(
+        `SELECT * FROM maquicombus_salida_detalles WHERE salida_id = ? AND producto_id = ? AND ABS(cantidad - ?) < 0.00005
+         ORDER BY ABS(costo_unitario - ?), id LIMIT 1`, [k.referencia_id, k.producto_id, k.cantidad, k.costo_unitario]);
+      if (d) {
+        await conn.query(
+          'UPDATE maquicombus_salida_detalles SET producto_id = ?, centro_costo_id = ?, cantidad = ?, costo_unitario = ?, valor_total = ? WHERE id = ?',
+          [nuevo.producto_id, nuevo.centro_costo_id, nuevo.cantidad, nuevo.costo_unitario, nuevo.valor_total, d.id]);
+        if (d.reserva_id && cambioCant) {
+          const delta = nuevo.cantidad - parseFloat(d.cantidad);
+          const [[rv]] = await conn.query('SELECT cantidad, cantidad_salida FROM maquicombus_reservas WHERE id = ? FOR UPDATE', [d.reserva_id]);
+          if (rv && parseFloat(rv.cantidad_salida) + delta > parseFloat(rv.cantidad) + 0.00005) throw falla('La cantidad supera el saldo de la reserva de esta salida');
+          await conn.query('UPDATE maquicombus_reservas SET cantidad_salida = cantidad_salida + ? WHERE id = ?', [delta, d.reserva_id]);
+          // La salida de reserva también consume stock reservado.
+          await conn.query('UPDATE maquicombus_inventario SET stock_reservado = GREATEST(stock_reservado - ?, 0) WHERE producto_id = ? AND almacen_id = ?',
+            [delta, nuevo.producto_id, nuevo.almacen_id]);
+        }
+      }
+    }
+
+    // Transferencias: cantidad y costo deben ser iguales en la salida y en la entrada.
+    if (k.transferencia_detalle_id && (cambioCant || cambioCosto)) {
+      const [otras] = await conn.query(
+        `SELECT * FROM maquicombus_kardex WHERE transferencia_detalle_id = ? AND id <> ?
+         AND tipo_documento IN ('TRANSFERENCIA_IN','TRANSFERENCIA_OUT') FOR UPDATE`, [k.transferencia_detalle_id, k.id]);
+      for (const o of otras) {
+        await assertPeriodoAbierto(conn, o.fecha);
+        await conn.query('UPDATE maquicombus_kardex SET cantidad = ?, costo_unitario = ?, valor_total = ? WHERE id = ?',
+          [nuevo.cantidad, nuevo.costo_unitario, nuevo.valor_total, o.id]);
+        await moverStock(conn, o.producto_id, o.almacen_id, conSigno({ ...o, cantidad: nuevo.cantidad }) - conSigno(o));
+        marcar(o.producto_id, o.almacen_id);
+      }
+      await conn.query('UPDATE maquicombus_transferencia_detalles SET cantidad = ?, costo_unitario = ? WHERE id = ?',
+        [nuevo.cantidad, nuevo.costo_unitario, k.transferencia_detalle_id]);
+    }
+
+    for (const [p, a] of pares.values()) await rehacerSaldos(conn, p, a);
+    await conn.commit();
+
+    await registrarAuditoria({
+      usuarioId: req.user.id, usuarioNombre: req.user.nombre, ip: getClientIP(req),
+      modulo: 'kardex', accion: 'editar', tabla: 'maquicombus_kardex', registroId: k.id,
+      valorAnterior: k, valorNuevo: nuevo,
+    });
+    res.json({ message: 'Movimiento actualizado' });
+  } catch (err) {
+    if (conn) await conn.rollback();
+    console.error('[kardex/editar]', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Error al editar el movimiento' });
+  } finally {
+    if (conn) conn.release();
   }
 });
 

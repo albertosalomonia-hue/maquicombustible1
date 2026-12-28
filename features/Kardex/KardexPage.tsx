@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
-import { BookOpen, Filter, Plus, Scale, Search, FileDown, RefreshCw } from 'lucide-react'
+import { BookOpen, Filter, Plus, Scale, Search, FileDown, RefreshCw, Pencil } from 'lucide-react'
 import { useForm } from 'react-hook-form'
 import toast from 'react-hot-toast'
 import api from '../../services/api'
@@ -12,6 +12,7 @@ import EmptyState from '../../components/ui/EmptyState'
 import { useAuth } from '../../context/AuthContext'
 import KardexIndexado from './KardexIndexado'
 import KardexCuadre from './KardexCuadre'
+import KardexEditar from './KardexEditar'
 
 const n2 = (n: any) => parseFloat(String(n) || '0').toFixed(2)
 const n4 = (n: any) => parseFloat(String(n) || '0').toFixed(4)
@@ -37,6 +38,7 @@ export default function KardexPage() {
   const [search, setSearch] = useState('')
   const [filters, setFilters] = useState({ producto_id: '', almacen_id: almacenId ? String(almacenId) : '', fecha_desde: '', fecha_hasta: '' })
   const [ajusteModal, setAjusteModal] = useState(false)
+  const [editarId, setEditarId] = useState<number | null>(null)
   const [page, setPage] = useState(1)
   const [exportando, setExportando] = useState(false)
   const [vista, setVista] = useState<'detalle' | 'indexado'>('detalle')
@@ -420,6 +422,7 @@ export default function KardexPage() {
                         className="px-3 py-1.5 text-xs font-bold text-blue-700 bg-blue-50 text-center border-b border-blue-200 border-x border-blue-200">
                         SALDO
                       </th>
+                      {esAdmin && <th className={thL} rowSpan={2}>Acción</th>}
                     </tr>
                     {/* Fila 2: sub-columnas */}
                     <tr className="bg-slate-50 border-b border-slate-200">
@@ -534,6 +537,13 @@ export default function KardexPage() {
                           <td className={`${tdBase} border-r border-blue-100 text-blue-700 font-bold`}>
                             {S(m.saldo_valor)}
                           </td>
+                          {esAdmin && (
+                            <td className={tdL}>
+                              <button type="button" className="btn-secondary text-xs py-1 px-2" title="Editar movimiento" onClick={() => setEditarId(m.id)}>
+                                <Pencil size={13} /> Editar
+                              </button>
+                            </td>
+                          )}
                         </tr>
                       )
                     })}
@@ -561,6 +571,7 @@ export default function KardexPage() {
                           <td className="px-3 py-2 text-xs text-right text-blue-700 border-r border-blue-200">
                             {ultimoSaldo ? S(ultimoSaldo.saldo_valor) : ''}
                           </td>
+                          {esAdmin && <td />}
                         </tr>
                       </tfoot>
                     )
@@ -587,6 +598,11 @@ export default function KardexPage() {
             </>
           )}
       </div>}
+
+      {editarId !== null && (
+        <KardexEditar id={editarId} onClose={() => setEditarId(null)}
+          productos={catalogo || []} almacenes={almacenes || []} tipos={TIPO_LABEL} />
+      )}
 
       {/* Modal ajuste */}
       <Modal isOpen={ajusteModal} onClose={() => { setAjusteModal(false); ajReset() }} title="Ajuste de Inventario">
