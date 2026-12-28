@@ -23,9 +23,10 @@ const titles: Record<string, string> = {
 
 interface HeaderProps {
   onMenuClick: () => void
+  menuSiempre?: boolean
 }
 
-export default function Header({ onMenuClick }: HeaderProps) {
+export default function Header({ onMenuClick, menuSiempre }: HeaderProps) {
   const { user } = useAuth()
   const pathname = usePathname()
   const router = useRouter()
@@ -44,7 +45,8 @@ export default function Header({ onMenuClick }: HeaderProps) {
       <div className="flex items-center gap-4">
         <button
           onClick={onMenuClick}
-          className="lg:hidden p-2 rounded-lg text-slate-400 hover:bg-slate-100 transition-colors"
+          className={`${menuSiempre ? '' : 'lg:hidden'} p-2 rounded-lg text-slate-400 hover:bg-slate-100 transition-colors`}
+          title="Menú"
         >
           <Menu size={20} />
         </button>
